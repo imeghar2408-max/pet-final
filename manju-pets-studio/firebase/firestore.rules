@@ -1,0 +1,447 @@
+rules_version = '2';
+
+// Phase 2 and Phase 3 authorization. Hiding a screen is not access control.
+// Deploy these rules before storing real customer data.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function userDoc() {
+      return get(userPath()).data;
+    }
+
+    function hasProfile() {
+      return signedIn() && exists(userPath());
+    }
+
+    function isAdmin() {
+      return hasProfile()
+        && userDoc().role == 'ADMIN'
+        && userDoc().disabled != true;
+    }
+
+    function isStaff() {
+      return hasProfile()
+        && userDoc().role == 'STAFF'
+        && userDoc().disabled != true
+        && exists(/databases/$(database)/documents/staff/$(request.auth.uid))
+        && get(/databases/$(database)/documents/staff/$(request.auth.uid)).data.active == true;
+    }
+
+    function isCustomer() {
+      return hasProfile()
+        && userDoc().role == 'CUSTOMER'
+        && userDoc().disabled != true;
+    }
+
+    function invitePath(email) {
+      return /databases/$(database)/documents/staff_invites/$(email);
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.disabled == false
+        && request.resource.data.email is string
+        && request.auth.token.email.lower() == request.resource.data.email
+        && (
+          request.resource.data.role == 'CUSTOMER'
+          || (
+            request.resource.data.role == 'STAFF'
+            && exists(invitePath(request.resource.data.email))
+            && get(invitePath(request.resource.data.email)).data.claimed == false
+          )
+        );
+      allow update: if isAdmin()
+        || (
+          signedIn()
+          && request.auth.uid == uid
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.disabled == resource.data.disabled
+        )
+        || (
+          signedIn()
+          && request.auth.uid == uid
+          && resource.data.role == 'CUSTOMER'
+          && request.resource.data.role == 'STAFF'
+          && request.resource.data.disabled == resource.data.disabled
+          && exists(/databases/$(database)/documents/walker_applications/$(uid))
+          && get(/databases/$(database)/documents/walker_applications/$(uid)).data.status == 'PAID'
+        );
+      allow delete: if false;
+    }
+
+    match /customers/{uid} {
+      allow read: if isAdmin() || (isCustomer() && request.auth.uid == uid);
+      allow create, update: if isCustomer() && request.auth.uid == uid;
+      allow delete: if false;
+    }
+
+    match /walker_applications/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.status == 'PENDING'
+        && request.resource.data.fullName is string
+        && request.resource.data.dateOfBirth is string
+        && request.resource.data.mobileNumber is string
+        && request.resource.data.address is string
+        && request.resource.data.aadhaarPhotoUrl is string;
+      allow update: if isAdmin()
+        || (
+          signedIn()
+          && request.auth.uid == uid
+          && resource.data.status == 'REJECTED'
+          && request.resource.data.status == 'PENDING'
+          && request.resource.data.uid == uid
+        );
+      allow delete: if false;
+    }
+
+    match /staff/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if isAdmin()
+        || (
+          signedIn()
+          && request.auth.uid == uid
+          && get(userPath()).data.role == 'STAFF'
+          && request.resource.data.active == true
+          && request.resource.data.userId == uid
+        );
+      allow update: if isAdmin()
+        || (
+          isStaff()
+          && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['phone', 'availabilityNote', 'updatedAt'])
+        );
+      allow delete: if false;
+    }
+
+    match /staff_invites/{email} {
+      allow read: if isAdmin()
+        || (signedIn() && request.auth.token.email.lower() == email);
+      allow create: if isAdmin()
+        && request.resource.data.claimed == false
+        && request.resource.data.email == email
+        && request.resource.data.invitedBy == request.auth.uid;
+      allow update: if isAdmin()
+        || (
+          signedIn()
+          && request.auth.token.email.lower() == email
+          && resource.data.claimed == false
+          && request.resource.data.claimed == true
+          && request.resource.data.claimedBy == request.auth.uid
+          && request.resource.data.email == resource.data.email
+          && exists(userPath())
+          && get(userPath()).data.role == 'STAFF'
+          && get(userPath()).data.email == email
+          && exists(/databases/$(database)/documents/staff/$(request.auth.uid))
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /pets/{petId} {
+      allow read: if isAdmin()
+        || (isCustomer() && resource.data.customerId == request.auth.uid);
+      allow create: if isCustomer() && request.resource.data.customerId == request.auth.uid;
+      allow update, delete: if isCustomer() && resource.data.customerId == request.auth.uid;
+    }
+
+    match /addresses/{addressId} {
+      allow read, update, delete: if isAdmin()
+        || (isCustomer() && resource.data.customerId == request.auth.uid);
+      allow create: if isCustomer() && request.resource.data.customerId == request.auth.uid;
+    }
+
+    match /bookings/{bookingId} {
+      allow read: if isAdmin()
+        || (isCustomer() && resource.data.customerId == request.auth.uid)
+        || (
+          isStaff()
+          && exists(/databases/$(database)/documents/booking_assignments/$(bookingId))
+          && get(/databases/$(database)/documents/booking_assignments/$(bookingId)).data.staffId == request.auth.uid
+        );
+      allow create: if isCustomer()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'REQUESTED'
+        && request.resource.data.serviceId is string
+        && request.resource.data.petId is string
+        && request.resource.data.addressId is string
+        && request.resource.data.slotId is string
+        && request.resource.data.scheduledDate is string
+        && request.resource.data.scheduledStart is string
+        && request.resource.data.amountMinorUnits is number
+        && request.resource.data.amountMinorUnits >= 0
+        && request.resource.data.currencyCode is string
+        && request.resource.data.paymentMethod in ['UPI', 'CARD', 'CASH']
+        && request.resource.data.paymentStatus == 'UNPAID';
+      allow update: if (
+          isAdmin()
+          && request.resource.data.status != 'REFUNDED'
+        )
+        || (
+          isCustomer()
+          && resource.data.customerId == request.auth.uid
+          && resource.data.status == 'REQUESTED'
+          && request.resource.data.status == 'CANCELLED'
+          && request.resource.data.customerId == resource.data.customerId
+          && request.resource.data.amountMinorUnits == resource.data.amountMinorUnits
+          && request.resource.data.serviceId == resource.data.serviceId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        )
+        || (
+          isCustomer()
+          && resource.data.customerId == request.auth.uid
+          && resource.data.status in ['CONFIRMED', 'ASSIGNED', 'PAYMENT_PENDING', 'IN_PROGRESS', 'COMPLETED']
+          && resource.data.paymentStatus in ['UNPAID', 'CHARGE_REQUESTED', 'SUBMITTED']
+          && request.resource.data.paymentStatus == 'SUBMITTED'
+          && request.resource.data.paymentMethod == resource.data.paymentMethod
+          && request.resource.data.customerId == resource.data.customerId
+          && request.resource.data.amountMinorUnits == resource.data.amountMinorUnits
+          && request.resource.data.status == resource.data.status
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paymentStatus', 'paymentReference', 'updatedAt'])
+        )
+        || (
+          isStaff()
+          && exists(/databases/$(database)/documents/booking_assignments/$(bookingId))
+          && get(/databases/$(database)/documents/booking_assignments/$(bookingId)).data.staffId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && (
+            (resource.data.status == 'CONFIRMED' && request.resource.data.status == 'IN_PROGRESS')
+            || (resource.data.status == 'IN_PROGRESS' && request.resource.data.status == 'COMPLETED')
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /booking_assignments/{bookingId} {
+      allow read: if isAdmin()
+        || (isStaff() && resource.data.staffId == request.auth.uid)
+        || (isCustomer() && resource.data.customerId == request.auth.uid);
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (
+          isStaff()
+          && resource.data.staffId == request.auth.uid
+          && request.resource.data.staffId == resource.data.staffId
+          && request.resource.data.customerId == resource.data.customerId
+          && request.resource.data.bookingId == resource.data.bookingId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'assignmentStatus',
+            'staffResponseNote',
+            'bookingStatus',
+            'beforePhotoNote',
+            'afterPhotoNote',
+            'beforePhotoUrl',
+            'afterPhotoUrl',
+            'updatedAt'
+          ])
+        );
+    }
+
+    match /booking_status_history/{historyId} {
+      allow read: if isAdmin()
+        || (isCustomer() && resource.data.customerId == request.auth.uid)
+        || (isStaff() && resource.data.staffId == request.auth.uid);
+      allow create: if (
+          isAdmin()
+          && request.resource.data.changedBy == request.auth.uid
+          && request.resource.data.bookingId is string
+          && request.resource.data.newStatus != 'REFUNDED'
+        )
+        || (
+          isStaff()
+          && request.resource.data.staffId == request.auth.uid
+          && request.resource.data.changedBy == request.auth.uid
+          && request.resource.data.bookingId is string
+          && (
+            request.resource.data.newStatus in ['IN_PROGRESS', 'COMPLETED']
+            || request.resource.data.previousStatus == request.resource.data.newStatus
+          )
+        )
+        || (
+          isCustomer()
+          && request.resource.data.customerId == request.auth.uid
+          && request.resource.data.changedBy == request.auth.uid
+          && request.resource.data.bookingId is string
+          && (
+            (
+              request.resource.data.previousStatus == ''
+              && request.resource.data.newStatus == 'REQUESTED'
+            )
+            || (
+              request.resource.data.previousStatus == 'REQUESTED'
+              && request.resource.data.newStatus == 'CANCELLED'
+            )
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    match /payments/{paymentId} {
+      allow read: if isAdmin()
+        || (isCustomer() && resource.data.customerId == request.auth.uid);
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /refunds/{refundId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /service_categories/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /services/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /service_packages/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /service_addons/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /membership_plans/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /memberships/{id} {
+      allow read: if isAdmin() || (isCustomer() && resource.data.customerId == request.auth.uid);
+      allow write: if isAdmin();
+    }
+
+    match /loyalty_transactions/{id} {
+      allow read: if isAdmin() || (isCustomer() && resource.data.customerId == request.auth.uid);
+      allow write: if isAdmin();
+    }
+
+    match /referrals/{id} {
+      allow read: if isAdmin() || (isCustomer() && resource.data.referrerCustomerId == request.auth.uid);
+      allow write: if isAdmin();
+    }
+
+    match /coupons/{id} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /reviews/{id} {
+      allow read: if isAdmin()
+        || (isCustomer() && resource.data.customerId == request.auth.uid)
+        || (signedIn() && resource.data.published == true);
+      allow create: if isCustomer() && request.resource.data.customerId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    match /offers/{id} {
+      allow read: if signedIn() && (resource.data.active == true || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    match /availability_slots/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /business_profile/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /service_areas/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /notifications/{id} {
+      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isAdmin()
+        && request.resource.data.userId is string
+        && request.resource.data.title is string
+        && request.resource.data.body is string;
+      allow update, delete: if false;
+    }
+
+    match /admin_inbox/{id} {
+      allow read: if isAdmin();
+      allow create: if isCustomer()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.bookingId is string
+        && request.resource.data.type == 'BOOKING_REQUESTED';
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /walk_sessions/{bookingId} {
+      allow read: if isAdmin()
+        || (
+          isCustomer()
+          && (
+            (resource != null && resource.data.customerId == request.auth.uid)
+            || (
+              resource == null
+              && exists(/databases/$(database)/documents/bookings/$(bookingId))
+              && get(/databases/$(database)/documents/bookings/$(bookingId)).data.customerId == request.auth.uid
+            )
+          )
+        )
+        || (
+          isStaff()
+          && (
+            (resource != null && resource.data.staffId == request.auth.uid)
+            || (
+              resource == null
+              && exists(/databases/$(database)/documents/booking_assignments/$(bookingId))
+              && get(/databases/$(database)/documents/booking_assignments/$(bookingId)).data.staffId == request.auth.uid
+            )
+          )
+        );
+      allow create: if isStaff()
+        && request.resource.data.bookingId == bookingId
+        && request.resource.data.staffId == request.auth.uid
+        && request.resource.data.status == 'ACTIVE'
+        && exists(/databases/$(database)/documents/booking_assignments/$(bookingId))
+        && get(/databases/$(database)/documents/booking_assignments/$(bookingId)).data.staffId == request.auth.uid
+        && request.resource.data.customerId == get(/databases/$(database)/documents/booking_assignments/$(bookingId)).data.customerId;
+      allow update: if isStaff()
+        && resource.data.staffId == request.auth.uid
+        && resource.data.status == 'ACTIVE'
+        && request.resource.data.status in ['ACTIVE', 'COMPLETED']
+        && request.resource.data.bookingId == resource.data.bookingId
+        && request.resource.data.staffId == resource.data.staffId
+        && request.resource.data.customerId == resource.data.customerId;
+      allow delete: if false;
+    }
+
+    match /admin_audit_logs/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.action is string
+        && request.resource.data.targetCollection is string;
+      allow update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
